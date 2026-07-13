@@ -307,8 +307,11 @@ struct common_sampler * common_sampler_init(
         }
     }
 
-    // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar or a
+    // user grammar is active, both of which need rbudget for thinking-block suppression)
+    const bool grammar_needs_thinking_state =
+        params.grammar_lazy || params.grammar.type == COMMON_GRAMMAR_TYPE_USER;
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (grammar_needs_thinking_state || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
         rbudget = common_reasoning_budget_init(
             vocab,
             {params.reasoning_budget_start},
@@ -456,8 +459,18 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     if (!gsmpl->rbudget) {
         return true;
     }
-    if (gsmpl->params.grammar_lazy) {
-        // if grammar is lazy, only apply when reasoning budget is not active
+    // A lazy grammar must not be triggered by text the model wrote while reasoning.
+    //
+    // A user grammar must not be applied there either, and for a sharper reason: it describes
+    // the ANSWER, and inside a reasoning block the model is not writing the answer yet. Applied
+    // from the first generated token - which, on a template that force-opens its thinking tag,
+    // lies inside that block - it constrains the reasoning instead, so the constrained output is
+    // emitted into the reasoning channel and `content` comes back empty.
+    //
+    // Grammars built by the chat template (json_schema, tool calls) are exempt: they model the
+    // reasoning block themselves and are prefilled with the generation prompt, so they are
+    // already reasoning-aware and must keep seeing every token.
+    if (gsmpl->params.grammar_lazy || gsmpl->params.grammar.type == COMMON_GRAMMAR_TYPE_USER) {
         const auto state = common_reasoning_budget_get_state(gsmpl->rbudget);
         return state == REASONING_BUDGET_IDLE || state == REASONING_BUDGET_DONE;
     }

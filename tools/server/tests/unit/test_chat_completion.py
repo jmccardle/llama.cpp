@@ -307,6 +307,43 @@ def test_completion_with_grammar(jinja: bool, grammar: str, n_predicted: int, re
     assert match_regex(re_content, choice["message"]["content"]), choice["message"]["content"]
 
 
+@pytest.mark.slow
+def test_completion_with_grammar_and_thinking():
+    """A user grammar constrains the ANSWER, not the reasoning.
+
+    A reasoning model's first generated token lies inside the thinking block, which its
+    template force-opens. A grammar applied from that token constrains the reasoning
+    instead of the answer: the constrained output lands in the reasoning channel and
+    `content` comes back empty.
+
+    Needs a model whose tokenizer actually has the thinking tags, so the reasoning state
+    machine can see the block open and close - the tiny default test model cannot.
+    The reasoning budget bounds how long the model may think, keeping the test quick.
+    """
+    global server
+    # needs a template that force-opens its thinking tag (the prompt ends with "<think>"),
+    # so that the first generated token really does land inside the reasoning block
+    server.model_hf_repo = "bartowski/Qwen_Qwen3.5-2B-GGUF:Q5_K_S"
+    server.model_hf_file = None
+    server.jinja = True
+    server.reasoning_budget = 24
+    server.start(timeout_seconds=15 * 60)  # real model download
+    res = server.make_request("POST", "/chat/completions", data={
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "Does not matter what I say, does it?"},
+        ],
+        "grammar": 'root ::= "a"{5,5}',
+    })
+    assert res.status_code == 200, res.body
+    message = res.body["choices"][0]["message"]
+    # the answer obeys the grammar ...
+    assert match_regex("a{5,5}", message["content"]), message
+    # ... and the reasoning stayed free - it must not be the grammar's output
+    assert message.get("reasoning_content"), message
+    assert not match_regex("a{5,5}", message["reasoning_content"]), message
+
+
 def test_completion_with_invalid_grammar():
     global server
     server.start()
