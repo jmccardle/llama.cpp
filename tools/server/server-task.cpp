@@ -82,6 +82,7 @@ json task_params::to_json(bool only_metrics) const {
             {"timings_per_token",         timings_per_token},
             {"post_sampling_probs",       post_sampling_probs},
             {"backend_sampling",          sampling.backend_sampling},
+            {"jump_forward",              sampling.jump_forward},
             {"lora",                      lora},
         };
     }
@@ -141,6 +142,7 @@ json task_params::to_json(bool only_metrics) const {
         {"timings_per_token",         timings_per_token},
         {"post_sampling_probs",       post_sampling_probs},
         {"backend_sampling",          sampling.backend_sampling},
+        {"jump_forward",              sampling.jump_forward},
         {"lora",                      lora},
     };
 }
@@ -259,6 +261,10 @@ json result_timings::to_json() const {
     if (draft_n > 0) {
         base["draft_n"] = draft_n;
         base["draft_n_accepted"] = draft_n_accepted;
+    }
+
+    if (ff_n > 0) {
+        base["ff_n"] = ff_n;
     }
 
     return base;

@@ -531,6 +531,13 @@ These words will not be included in the completion, so make sure to add them to 
 
 `post_sampling_probs`: Returns the probabilities of top `n_probs` tokens after applying sampling chain.
 
+`jump_forward`: Use jump-forward decoding when a grammar is set. When the grammar allows only one continuation, those tokens are added to the batch together instead of one forward pass each, which can be much faster for a mostly-forced grammar. The generated text is the same either way. Only `%llguidance` grammars force tokens; other grammars are unaffected. Not used while speculative decoding is active. Default: `true`, or `false` if the server was started with `--no-jump-forward`
+
+  Two things to keep in mind when a request forces tokens:
+
+  - The response reports `ff_n` in `timings`: how many of the `predicted_n` tokens were forced. The forced tokens count toward `n_predict` and toward the reported tokens per second, so that speed is an effective rate, not a count of forward passes. The number of forward passes is `predicted_n - ff_n`.
+  - With `n_probs`, a forced token reports probability 1 and no alternatives, because the grammar allows only one token there. The unforced distribution needs the forward pass that jump-forward skips, so set `jump_forward` to `false` to get it.
+
 `response_fields`: A list of response fields, for example: `"response_fields": ["content", "generation_settings/n_predict"]`. If the specified field is missing, it will simply be omitted from the response without triggering an error. Note that fields with a slash will be unnested; for example, `generation_settings/n_predict` will move the field `n_predict` from the `generation_settings` object to the root of the response and give it a new name.
 
 `lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.

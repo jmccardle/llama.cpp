@@ -213,6 +213,9 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
 
+    // jump-forward decoding: grammar-forced tokens to inject after the freely sampled token
+    llama_tokens ff_tokens;
+
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
@@ -329,6 +332,9 @@ struct server_slot {
     int32_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<int32_t> n_accepted_per_pos; // Accepted tokens per draft position
 
+    // Jump-forward stats
+    int32_t n_ff_total = 0; // total grammar-forced (fast-forwarded) tokens this request
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -358,6 +364,10 @@ struct server_slot {
         n_draft_accepted = 0;
         n_draft_verif_steps = 0;
         n_accepted_per_pos.clear();
+
+        // clear jump-forward state
+        ff_tokens.clear();
+        n_ff_total = 0;
 
         task_prev = std::move(task);
         task.reset();
@@ -483,6 +493,26 @@ struct server_slot {
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
         bool add_ok = true;
+        if (!ff_tokens.empty()) {
+            // jump-forward: add the sampled token and the forced run to one decode. only the last
+            // forced token needs logits, to sample the next free position
+            GGML_ASSERT(spec_draft.empty());
+
+            auto pos0 = prompt.tokens.pos_next();
+
+            add_ok &= batch.add(id, sampled, pos0++, false);
+            for (size_t i = 0; i < ff_tokens.size(); i++) {
+                add_ok &= batch.add(id, ff_tokens[i], pos0++, i + 1 == ff_tokens.size());
+            }
+            i_batch = batch.size() - 1; // the last forced token is the single output=true position
+
+            GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and ff tokens");
+
+            prompt.tokens.push_back(sampled);
+            prompt.tokens.insert(ff_tokens);
+            ff_tokens.clear();
+            return;
+        }
         if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.size();
@@ -560,6 +590,12 @@ struct server_slot {
         if (n_draft_total > 0) {
             timings.draft_n          = n_draft_total;
             timings.draft_n_accepted = n_draft_accepted;
+        }
+
+        // Add jump-forward metric (grammar-forced tokens). Combined with predicted_n this gives
+        // the forced-token share; the true forward-pass count is predicted_n - n_ff_total.
+        if (n_ff_total > 0) {
+            timings.ff_n = n_ff_total;
         }
 
         return timings;
@@ -3854,6 +3890,53 @@ private:
                 slot.release();
 
                 return;
+            }
+
+            // jump-forward decoding: consume and stream the tokens the grammar forces, then let
+            // handle_last_sampled_token() inject them in one decode. common_sampler_ff_tokens()
+            // returns empty unless an active grammar forces something.
+            // not used while speculating - both features own the slot's part of the batch
+            if (slot.task->params.sampling.jump_forward && !slot.can_speculate()) {
+                // clamp the forced run so injection cannot overflow the context or the batch:
+                //  - like get_n_draft_max: leave room for the sampled token and a context shift
+                //  - each of the n_parallel slots may add (1 + ff) tokens in the same batch
+                const int n_parallel = std::max(1, params_base.n_parallel);
+                const int n_max = std::min({ slot.n_remaining > 0 ? slot.n_remaining - 1 : slot.n_ctx,
+                                             slot.n_ctx - slot.prompt.n_tokens() - 2,
+                                             batch.n_tokens_alloc / n_parallel - 1 });
+                if (n_max > 0) {
+                    const auto ff = common_sampler_ff_tokens(slot.smpl.get(), (size_t) n_max);
+                    for (const llama_token ff_tok : ff) {
+                        common_sampler_accept(slot.smpl.get(), ff_tok, true);
+                        slot.n_decoded += 1;   // counts toward the effective tokens/s and the budget
+                        slot.n_ff_total += 1;
+                        slot.ff_tokens.push_back(ff_tok);
+
+                        completion_token_output ff_result;
+                        ff_result.tok          = ff_tok;
+                        ff_result.text_to_send = common_token_to_piece(slot.ctx_tgt, ff_tok, accept_special_token(slot, ff_tok));
+                        ff_result.prob         = 1.0f;
+
+                        // the grammar leaves one continuation, so the constrained probability is 1.
+                        // the unconstrained distribution needs the forward pass we just skipped.
+                        if (slot.task->params.sampling.n_probs > 0) {
+                            ff_result.probs.push_back({ ff_tok, ff_result.text_to_send, 1.0f });
+                        }
+
+                        if (!process_token(ff_result, slot)) {
+                            // stop string / n_predict / grammar-forced EOS reached inside the span
+                            slot.print_timings();
+                            send_final_response(slot);
+                            metrics.on_prediction(slot);
+                            slot.release();
+
+                            return;
+                        }
+                    }
+                    // process_token() set slot.sampled to the last forced token; restore the freely
+                    // sampled token so handle_last_sampled_token() injects `id` then the forced run.
+                    slot.sampled = id;
+                }
             }
 
             slot.print_timings_tg();

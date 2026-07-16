@@ -511,6 +511,19 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     gsmpl->prev.push_back(token);
 }
 
+std::vector<llama_token> common_sampler_ff_tokens(struct common_sampler * gsmpl, size_t n_max) {
+    if (!gsmpl || n_max == 0) {
+        return {};
+    }
+    // grammar_should_apply() also returns false when there is no grammar, and it is what keeps
+    // lazy grammars and the reasoning-budget interaction correct: no forcing while the grammar
+    // is inactive (e.g. inside a reasoning block for a user grammar).
+    if (!grammar_should_apply(gsmpl)) {
+        return {};
+    }
+    return llama_sampler_llg_ff_tokens(gsmpl->grmr, n_max);
+}
+
 void common_sampler_reset(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;

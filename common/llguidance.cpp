@@ -39,7 +39,19 @@ static const char * llama_sampler_llg_name(const llama_sampler * /*smpl*/) {
 static void llama_sampler_llg_accept_impl(llama_sampler * smpl, llama_token token) {
     auto * ctx = (llama_sampler_llg *) smpl->ctx;
     if (ctx->grammar) {
-        llg_matcher_consume_token(ctx->grammar, token);
+        // Once the grammar is complete it forces EOS (is_stopped); the sampler then still accepts
+        // that final EOS token, and consuming into a stopped matcher fails benignly. Skip it -- an
+        // already-stopped matcher has nothing more to consume.
+        if (llg_matcher_is_stopped(ctx->grammar)) {
+            return;
+        }
+        // A failed consume while the grammar is still active puts the matcher in an error state;
+        // the next compute_mask then fails and the constraint would silently die into the log (the
+        // observed SPM failure mode). Surface it: a dead constraint must be loud, never silently
+        // unconstrained.
+        if (llg_matcher_consume_token(ctx->grammar, token) != 0) {
+            LOG_ERR("llg consume error: %s\n", llg_matcher_get_error(ctx->grammar));
+        }
     }
 }
 
@@ -250,11 +262,34 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
         /* .ctx   = */ ctx);
 }
 
+std::vector<llama_token> llama_sampler_llg_ff_tokens(llama_sampler * smpl, size_t n_max) {
+    // Identify the llguidance sampler by its vtable; any other sampler forces nothing.
+    // This keeps the generic llama_sampler interface (llama.h) untouched.
+    if (n_max == 0 || smpl == nullptr || smpl->iface != &llama_sampler_llg_i) {
+        return {};
+    }
+    auto * ctx = (llama_sampler_llg *) smpl->ctx;
+    if (!ctx->grammar) {
+        return {};
+    }
+    std::vector<uint32_t> buf(n_max);
+    const int32_t n = llg_matcher_compute_ff_tokens(ctx->grammar, buf.data(), buf.size());
+    if (n < 0) {
+        LOG_ERR("llg ff error: %s\n", llg_matcher_get_error(ctx->grammar));
+        return {};
+    }
+    return std::vector<llama_token>(buf.begin(), buf.begin() + n);
+}
+
 #else
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab *, const char *, const char *) {
     LOG_WRN("llguidance (cmake -DLLAMA_LLGUIDANCE=ON) is not enabled");
     return nullptr;
+}
+
+std::vector<llama_token> llama_sampler_llg_ff_tokens(llama_sampler *, size_t) {
+    return {};
 }
 
 #endif  // LLAMA_USE_LLGUIDANCE

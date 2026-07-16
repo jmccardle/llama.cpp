@@ -294,6 +294,9 @@ struct common_params_sampling {
 
     bool backend_sampling = false;
 
+    // jump-forward decoding: inject grammar-forced tokens without a forward pass each
+    bool jump_forward = true;
+
     // print the parameters into a string
     std::string print() const;
 };

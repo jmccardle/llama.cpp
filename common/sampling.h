@@ -45,6 +45,12 @@ void common_sampler_free(struct common_sampler * gsmpl);
 
 // if is_generated is true, the token is accepted by the sampling chain, the reasoning budget sampler, and the grammar sampler
 void                    common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated);
+
+// query the grammar for forced (fast-forward) continuation tokens for jump-forward decoding.
+// returns empty when there is no grammar, the grammar is inactive (lazy / reasoning-budget gated),
+// or nothing is forced. n_max caps the count. The caller must common_sampler_accept() each returned
+// token before sampling the next free position, so the matcher and chain stay consistent.
+std::vector<llama_token> common_sampler_ff_tokens(struct common_sampler * gsmpl, size_t n_max);
 void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
 void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
@@ -117,6 +123,11 @@ std::vector<enum common_sampler_type> common_sampler_types_from_chars(const std:
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
+
+// low-level: forced continuation tokens for an llguidance sampler (empty for any other sampler,
+// no grammar, nothing forced, or matcher error). Prefer common_sampler_ff_tokens, which also
+// applies the grammar_should_apply() gating.
+std::vector<llama_token> llama_sampler_llg_ff_tokens(llama_sampler * smpl, size_t n_max);
 
 struct common_sampler_deleter {
     void operator()(common_sampler * s) { common_sampler_free(s); }

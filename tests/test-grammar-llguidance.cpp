@@ -1144,6 +1144,179 @@ start: /[A-Z ]*/)";
     assert(cur[tok_arr.selected].id == tok_eos);
 }
 
+// --- jump-forward (fast-forward token) tests -------------------------------------------
+
+// Is `tok` allowed by the grammar sampler's current mask? Applies a fresh one-hot candidate
+// array each call, so it reflects the matcher's live state (this is what would break if a
+// stale cached mask were served after a consume -- see test_ff_mask_staleness).
+static bool ff_token_allowed(llama_sampler * g, llama_token tok) {
+    auto n_vocab = llama_vocab_n_tokens(vocab);
+    std::vector<llama_token_data> cur;
+    cur.reserve(n_vocab);
+    for (llama_token id = 0; id < (llama_token) n_vocab; id++) {
+        cur.emplace_back(llama_token_data{ id, 0.0f, 0.0f });
+    }
+    auto arr = llama_token_data_array{ cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(g, &arr);
+    return cur[tok].logit >= 0.0f;  // apply sets disallowed tokens to -INFINITY
+}
+
+static void ff_accept_all(llama_sampler * g, const std::vector<llama_token> & toks) {
+    for (const auto t : toks) {
+        llama_sampler_accept(g, t);
+    }
+}
+
+// The lowest-id token the current mask permits, skipping EOS. At a forced-but-ambiguous token
+// boundary (where llguidance returns no ff token because the byte run splits across tokens more
+// than one way) exactly the legal continuations are unmasked; picking any one keeps the grammar
+// satisfiable. Returns LLAMA_TOKEN_NULL if only EOS remains.
+static llama_token ff_first_legal(llama_sampler * g, llama_token eos) {
+    auto n_vocab = llama_vocab_n_tokens(vocab);
+    std::vector<llama_token_data> cur;
+    cur.reserve(n_vocab);
+    for (llama_token id = 0; id < (llama_token) n_vocab; id++) {
+        cur.emplace_back(llama_token_data{ id, 0.0f, 0.0f });
+    }
+    auto arr = llama_token_data_array{ cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(g, &arr);
+    for (llama_token id = 0; id < (llama_token) n_vocab; id++) {
+        if (id != eos && cur[id].logit >= 0.0f) {
+            return id;
+        }
+    }
+    return LLAMA_TOKEN_NULL;
+}
+
+// Drive a grammar exactly the way the server will: at each step take forced (ff) tokens if any
+// (the jump), otherwise sample the one masked-legal token, until EOS is forced. Reconstruct the
+// output bytes and prove byte-equivalence to the grammar's only legal string (invariant #1).
+// llguidance returns ff only for unambiguous token-boundary runs, so ff jumps do NOT cover every
+// forced byte -- the ambiguous seams fall through to masked sampling; both together must be exact.
+static void test_ff_tokens() {
+    fprintf(stdout, "test_ff_tokens\n");
+    const char * grammar = "%llguidance {}\nstart: \"BEGIN-\" (\"alpha\" | \"beta\") \"-END-9876543210\"";
+    llama_sampler * g = llama_sampler_init_llg(vocab, "lark", grammar);
+    assert(g != nullptr);
+
+    auto eos = llama_vocab_eot(vocab);
+    if (eos == LLAMA_TOKEN_NULL) {
+        eos = llama_vocab_eos(vocab);
+    }
+
+    std::string out;
+    int  n_forced = 0;
+    int  n_free   = 0;
+    int  max_ff_run = 0;
+    bool eos_forced = false;
+    for (int step = 0; step < 200; step++) {
+        auto ff = llama_sampler_llg_ff_tokens(g, 64);
+        if (!ff.empty()) {
+            max_ff_run = std::max(max_ff_run, (int) ff.size());
+            n_forced  += (int) ff.size();
+            out       += common_detokenize(vocab, ff, true);
+            ff_accept_all(g, ff);
+            continue;
+        }
+        if (ff_token_allowed(g, eos)) {  // grammar complete
+            eos_forced = true;
+            break;
+        }
+        llama_token next = ff_first_legal(g, eos);
+        assert(next != LLAMA_TOKEN_NULL);
+        out += common_token_to_piece(vocab, next, true);
+        llama_sampler_accept(g, next);
+        n_free++;
+    }
+    fprintf(stderr, "[ff] out='%s' forced=%d free=%d max_ff_run=%d\n", out.c_str(), n_forced, n_free, max_ff_run);
+    assert(eos_forced);
+    // greedy lowest-id branch is deterministic; either legal string is acceptable
+    assert(out == "BEGIN-alpha-END-9876543210" || out == "BEGIN-beta-END-9876543210");
+    // jump-forward must actually jump: a multi-token forced run occurred (the "-END-9876543210" tail)
+    assert(max_ff_run >= 2);
+    assert(n_forced > n_free);
+    llama_sampler_free(g);
+
+    // n_max clamps the returned count (fresh matcher forces at least one token; ask for 1)
+    g = llama_sampler_init_llg(vocab, "lark", grammar);
+    assert(llama_sampler_llg_ff_tokens(g, 1).size() == 1);
+    assert(llama_sampler_llg_ff_tokens(g, 0).empty());
+    llama_sampler_free(g);
+
+    // a non-llguidance sampler forces nothing
+    llama_sampler * dist = llama_sampler_init_dist(42);
+    assert(llama_sampler_llg_ff_tokens(dist, 64).empty());
+    llama_sampler_free(dist);
+}
+
+static int ff_count_allowed(llama_sampler * g) {
+    auto n_vocab = llama_vocab_n_tokens(vocab);
+    std::vector<llama_token_data> cur;
+    cur.reserve(n_vocab);
+    for (llama_token id = 0; id < (llama_token) n_vocab; id++) {
+        cur.emplace_back(llama_token_data{ id, 0.0f, 0.0f });
+    }
+    auto arr = llama_token_data_array{ cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(g, &arr);
+    int n = 0;
+    for (llama_token id = 0; id < (llama_token) n_vocab; id++) {
+        if (cur[id].logit >= 0.0f) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// Open question 4 (the subtlest correctness trap): after consuming a token the cached mask is
+// stale; the next apply MUST reflect the new state. The server order is apply(cache) -> accept
+// -> apply(recompute) with no compute_ff between. If llguidance failed to invalidate the cached
+// mask on consume, apply would keep serving the first mask: the allowed-token count would freeze
+// and driving the grammar would either desync the bytes or never reach EOS. Assert both that the
+// drive stays byte-exact AND that the allowed-count genuinely moved across positions.
+static void test_ff_mask_staleness() {
+    fprintf(stdout, "test_ff_mask_staleness\n");
+    const char * grammar = "%llguidance {}\nstart: \"X\" (\"cat\" | \"dog\") \"Y\"";
+    llama_sampler * g = llama_sampler_init_llg(vocab, "lark", grammar);
+    assert(g != nullptr);
+
+    auto eos = llama_vocab_eot(vocab);
+    if (eos == LLAMA_TOKEN_NULL) {
+        eos = llama_vocab_eos(vocab);
+    }
+
+    std::string out;
+    int  prev_count = -1;
+    bool count_moved = false;
+    bool eos_forced  = false;
+    for (int step = 0; step < 200; step++) {
+        auto ff = llama_sampler_llg_ff_tokens(g, 64);
+        if (!ff.empty()) {
+            out += common_detokenize(vocab, ff, true);
+            ff_accept_all(g, ff);
+            continue;
+        }
+        int count = ff_count_allowed(g);       // apply -> recomputes against live state
+        if (prev_count != -1 && count != prev_count) {
+            count_moved = true;                // the mask changed after a consume: not stale
+        }
+        prev_count = count;
+        if (ff_token_allowed(g, eos)) {
+            eos_forced = true;
+            break;
+        }
+        llama_token next = ff_first_legal(g, eos);
+        assert(next != LLAMA_TOKEN_NULL);
+        out += common_token_to_piece(vocab, next, true);
+        llama_sampler_accept(g, next);         // consume -> the NEXT apply must not be stale
+    }
+    fprintf(stderr, "[ff-stale] out='%s' count_moved=%d\n", out.c_str(), (int) count_moved);
+    assert(eos_forced);
+    assert(out == "XcatY" || out == "XdogY");
+    assert(count_moved);
+
+    llama_sampler_free(g);
+}
+
 int main(int argc, const char ** argv) {
     fprintf(stdout, "Running llguidance integration tests...\n");
 
@@ -1195,6 +1368,9 @@ int main(int argc, const char ** argv) {
     test_json_schema();
 
     test_sampler_chain();
+
+    test_ff_tokens();
+    test_ff_mask_staleness();
 
     llama_free(ctx);
     llama_model_free(model);

@@ -187,6 +187,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("backend_sampling", params.sampling.backend_sampling))
         ->set_desc("Use backend sampling instead of llama.cpp sampling"));
 
+    add((new field_bool("jump_forward", params.sampling.jump_forward))
+        ->set_desc("Decode grammar-forced tokens without one forward pass each"));
+
     add((new field_bool("post_sampling_probs", params.post_sampling_probs))
         ->set_desc("Return probabilities of top n_probs tokens after applying the sampling chain"));
 

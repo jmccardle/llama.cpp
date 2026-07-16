@@ -276,6 +276,9 @@ struct result_timings {
     int32_t draft_n = 0;
     int32_t draft_n_accepted = 0;
 
+    // Optional jump-forward metric - grammar-forced tokens; only included when > 0
+    int32_t ff_n = 0;
+
     json to_json() const;
 };
 
