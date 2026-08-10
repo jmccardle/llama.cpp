@@ -178,14 +178,17 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
 
         llama_token token = i;
         auto        dp    = (char *) token_bytes + offset;
-        auto        size  = llama_detokenize(vocab, &token, 1, dp, max_token, false, false);
+        // llguidance needs the exact bytes of each token. llama_detokenize() works on a sequence:
+        // it strips the leading space of the first token when the vocab has add_space_prefix, and
+        // applies clean_spaces. Per token that corrupts every SPM piece, so ask for the piece.
+        auto        size  = llama_token_to_piece(vocab, token, dp, max_token, 0, false);
         if (size < 0) {
-            GGML_ABORT("llama_detokenize failed\n");
+            GGML_ABORT("llama_token_to_piece failed\n");
         }
         if (size == 0) {
-            size = llama_detokenize(vocab, &token, 1, dp + 1, max_token - 1, false, true);
+            size = llama_token_to_piece(vocab, token, dp + 1, max_token - 1, 0, true);
             if (size < 0) {
-                GGML_ABORT("llama_detokenize failed\n");
+                GGML_ABORT("llama_token_to_piece failed\n");
             }
             if (size != 0) {
                 *dp = '\xff';  // special token prefix marker
