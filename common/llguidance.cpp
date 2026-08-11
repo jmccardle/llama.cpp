@@ -136,6 +136,38 @@ static size_t llama_sampler_llg_tokenize_fn(const void * user_data, const uint8_
     return r;
 }
 
+// llguidance requires tokenize_fn to return exactly the bytes it was given. SentencePiece vocabs
+// prepend a space when add_space_prefix is set and llama_tokenize() has no per-call override.
+static bool llama_sampler_llg_tokenize_is_exact(const llama_vocab * vocab) {
+    const std::vector<std::string> probes = { "The", "a b", "1\n2" };
+
+    for (const auto & probe : probes) {
+        std::vector<llama_token> tokens(probe.size() + 8);
+
+        const int32_t n_tokens = llama_tokenize(vocab, probe.data(), (int32_t) probe.size(), tokens.data(),
+                                                (int32_t) tokens.size(), false, true);
+        if (n_tokens <= 0) {
+            return false;
+        }
+
+        std::string text;
+        for (int32_t i = 0; i < n_tokens; i++) {
+            char          buf[128];
+            const int32_t n = llama_token_to_piece(vocab, tokens[i], buf, sizeof(buf), 0, false);
+            if (n < 0) {
+                return false;
+            }
+            text.append(buf, n);
+        }
+
+        if (text != probe) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab) {
     // TODO store the tokenizer in the vocab somehow
     static const llama_vocab * vocab_cache;
@@ -166,14 +198,16 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
 
         llama_token token = i;
         auto        dp    = (char *) token_bytes + offset;
-        auto        size  = llama_detokenize(vocab, &token, 1, dp, max_token, false, false);
+        // llama_detokenize() works on a sequence: it drops the leading space of the first token
+        // when the vocab has add_space_prefix, so ask for the piece instead
+        auto        size  = llama_token_to_piece(vocab, token, dp, max_token, 0, false);
         if (size < 0) {
-            GGML_ABORT("llama_detokenize failed\n");
+            GGML_ABORT("llama_token_to_piece failed\n");
         }
         if (size == 0) {
-            size = llama_detokenize(vocab, &token, 1, dp + 1, max_token - 1, false, true);
+            size = llama_token_to_piece(vocab, token, dp + 1, max_token - 1, 0, true);
             if (size < 0) {
-                GGML_ABORT("llama_detokenize failed\n");
+                GGML_ABORT("llama_token_to_piece failed\n");
             }
             if (size != 0) {
                 *dp = '\xff';  // special token prefix marker
@@ -185,6 +219,13 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
         offset += size;
     }
 
+    // without an exact tokenizer, llguidance falls back to its own token table. It then stops
+    // forcing bytes, which loses token healing but keeps the mask correct.
+    const bool is_exact = llama_sampler_llg_tokenize_is_exact(vocab);
+    if (!is_exact) {
+        LOG_WRN("%s: tokenizer is not byte exact, using greedy tokenization\n", __func__);
+    }
+
     LlgTokenizerInit tinit = {
         /* .vocab_size                         = */ (uint32_t) vocab_size,
         /* .tok_eos                            = */ (uint32_t) tok_eos,
@@ -192,8 +233,8 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
         /* .token_bytes                        = */ token_bytes,
         /* .tokenizer_json                     = */ nullptr,
         /* .tokenize_assumes_string            = */ true,
-        /* .tokenize_fn                        = */ llama_sampler_llg_tokenize_fn,
-        /* .use_approximate_greedy_tokenize_fn = */ false,
+        /* .tokenize_fn                        = */ is_exact ? llama_sampler_llg_tokenize_fn : nullptr,
+        /* .use_approximate_greedy_tokenize_fn = */ !is_exact,
         /* .tokenize_user_data                 = */ vocab,
         /* .slices                             = */ nullptr,
     };

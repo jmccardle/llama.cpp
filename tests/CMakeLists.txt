@@ -146,6 +146,7 @@ endif()
 
 if (LLAMA_LLGUIDANCE)
     llama_build_and_test(test-grammar-llguidance.cpp ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+    llama_test(test-grammar-llguidance NAME test-grammar-llguidance-spm ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
 endif ()
 
 llama_build(test-recurrent-state-rollback.cpp)
