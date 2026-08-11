@@ -1144,6 +1144,96 @@ start: /[A-Z ]*/)";
     assert(cur[tok_arr.selected].id == tok_eos);
 }
 
+// the tests above tokenize their own input strings, which needs a byte exact tokenizer. A vocab
+// that adds a space prefix (SentencePiece) cannot express "abc" as tokens, only " abc".
+static bool tokenizer_is_exact(void) {
+    const std::string text = "The";
+
+    std::string out;
+    for (const auto token : common_tokenize(vocab, text, false, false)) {
+        out += common_token_to_piece(vocab, token, false);
+    }
+
+    return out == text;
+}
+
+// llguidance needs the exact bytes of every token. This grammar forbids a space, so no allowed
+// token may hold one. llama_detokenize() strips a leading space (lstrip on the first token when
+// the vocab has add_space_prefix, and the clean_spaces passes on " ?!.,"), which hides the space
+// from llguidance and lets it pass the token.
+static void test_no_space_tokens(void) {
+    auto * grammar = llama_sampler_init_llg(vocab, "lark", "start: /[.a-z]{2,6}/ \"!\"");
+
+    const auto n_vocab = llama_vocab_n_tokens(vocab);
+
+    std::vector<llama_token_data> cur;
+    cur.reserve(n_vocab);
+    for (llama_token token_id = 0; token_id < (llama_token) n_vocab; token_id++) {
+        cur.emplace_back(llama_token_data{ token_id, 0.0f, 0.0f });
+    }
+    auto tok_arr = llama_token_data_array{ cur.data(), cur.size(), -1, false };
+
+    llama_sampler_apply(grammar, &tok_arr);
+
+    int n_bad = 0;
+    for (llama_token token_id = 0; token_id < (llama_token) n_vocab; token_id++) {
+        if (cur[token_id].logit < 0.0f) {
+            continue;
+        }
+
+        const std::string piece = common_token_to_piece(vocab, token_id, false);
+        if (piece.find(' ') != std::string::npos) {
+            if (n_bad < 8) {
+                fprintf(stderr, "  space in allowed token %d \"%s\"\n", token_id, piece.c_str());
+            }
+            n_bad++;
+        }
+    }
+
+    fprintf(stderr, "allowed tokens holding a space: %d\n", n_bad);
+    assert(n_bad == 0);
+
+    llama_sampler_free(grammar);
+}
+
+// This grammar admits one string, so every allowed token must spell its first bytes. A tokenizer
+// that is not byte exact allows a token with a leading space here, which the matcher then rejects
+// and the constraint dies into the log: the client gets free text and no error.
+static void test_forced_mask_bytes(void) {
+    const std::string literal = "hello world";
+
+    auto * grammar = llama_sampler_init_llg(vocab, "lark", ("start: \"" + literal + "\"").c_str());
+
+    const auto n_vocab = llama_vocab_n_tokens(vocab);
+
+    std::vector<llama_token_data> cur;
+    cur.reserve(n_vocab);
+    for (llama_token token_id = 0; token_id < (llama_token) n_vocab; token_id++) {
+        cur.emplace_back(llama_token_data{ token_id, 0.0f, 0.0f });
+    }
+    auto tok_arr = llama_token_data_array{ cur.data(), cur.size(), -1, false };
+
+    llama_sampler_apply(grammar, &tok_arr);
+
+    int n_allowed = 0;
+    for (llama_token token_id = 0; token_id < (llama_token) n_vocab; token_id++) {
+        if (cur[token_id].logit < 0.0f) {
+            continue;
+        }
+        n_allowed++;
+
+        const std::string piece = common_token_to_piece(vocab, token_id, false);
+        fprintf(stderr, "  allowed: %d \"%s\"\n", token_id, piece.c_str());
+        assert(!piece.empty());
+        assert(literal.rfind(piece, 0) == 0);
+    }
+
+    fprintf(stderr, "mask allows %d of %d tokens\n", n_allowed, (int) n_vocab);
+    assert(n_allowed > 0);
+
+    llama_sampler_free(grammar);
+}
+
 int main(int argc, const char ** argv) {
     fprintf(stdout, "Running llguidance integration tests...\n");
 
@@ -1188,13 +1278,20 @@ int main(int argc, const char ** argv) {
 
     vocab = llama_model_get_vocab(model);
 
-    test_simple_grammar();
-    test_complex_grammar();
-    test_special_chars();
-    test_quantifiers();
-    test_json_schema();
+    test_no_space_tokens();
+    test_forced_mask_bytes();
 
-    test_sampler_chain();
+    if (tokenizer_is_exact()) {
+        test_simple_grammar();
+        test_complex_grammar();
+        test_special_chars();
+        test_quantifiers();
+        test_json_schema();
+
+        test_sampler_chain();
+    } else {
+        fprintf(stderr, "vocab tokenizer is not byte exact, skipping the string tests\n");
+    }
 
     llama_free(ctx);
     llama_model_free(model);

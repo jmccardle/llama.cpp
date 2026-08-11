@@ -1156,7 +1156,7 @@ extern "C" {
     /// @return Returns INT32_MIN on overflow (e.g., tokenization result size exceeds int32_t limit)
     /// @param add_special Allow to add BOS and EOS tokens if model is configured to do so.
     /// @param parse_special Allow tokenizing special and/or control tokens which otherwise are not exposed and treated
-    ///                      as plaintext. Does not insert a leading space.
+    ///                      as plaintext.
     LLAMA_API int32_t llama_tokenize(
         const struct llama_vocab * vocab,
                       const char * text,
